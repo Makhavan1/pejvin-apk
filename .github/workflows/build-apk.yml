@@ -1,10 +1,8 @@
 # ============================================================
-#   Pejvin  -  cloud build (v3.1)
-#   fixes vs v3:
-#     - no free-disk-space action (it hangs on current runners; 89 GB is enough)
-#     - no android-actions/setup-android (it failed); cmdline-tools installed directly
-#     - no push trigger -> a file update no longer starts a second build
-#     - concurrency: a new run cancels the previous one
+#   Pejvin  -  cloud build (v3.2)
+#   new in v3.2: the repo has 28 git submodules and the build
+#   cannot configure without them -> checkout now fetches them,
+#   and a step verifies they are really there before Gradle runs.
 # ============================================================
 name: build-pejvin-apk
 
@@ -21,18 +19,55 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 340
 
     steps:
       - name: Free space report
         run: df -h / ; nproc ; free -g
 
-      - name: Get the client source
+      - name: Get the client source (with submodules)
         uses: actions/checkout@v4
         with:
           repository: owpengram/owpengram-android-client
           path: client
           fetch-depth: 1
+          submodules: recursive
+
+      - name: Check submodules
+        working-directory: client
+        run: |
+          set -u
+          echo "=== submodules present ==="
+          git submodule status --recursive 2>/dev/null | head -40
+
+          echo "=== checking the ones the build cannot live without ==="
+          missing=0
+          for d in \
+            TMessagesProj_Modules/media \
+            TMessagesProj_Modules/jlatexmath \
+            TMessagesProj/jni/td \
+            TMessagesProj/jni/boringssl \
+            TMessagesProj/jni/third_party/boringssl \
+            TMessagesProj/jni/voip/webrtc \
+            TMessagesProj/jni/third_party/ffmpeg \
+            TMessagesProj/jni/third_party/libvpx \
+            TMessagesProj/jni/third_party/dav1d \
+            TMessagesProj/jni/tgcalls
+          do
+            if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then
+              echo "  OK   $d"
+            else
+              echo "  EMPTY $d"
+              missing=$((missing+1))
+            fi
+          done
+
+          if [ "$missing" -gt 0 ]; then
+            echo "##[error] $missing submodule(s) are empty - the Gradle build cannot configure"
+            echo "##[error] try: git submodule update --init --recursive --depth 1"
+            exit 1
+          fi
+          echo "submodules look complete"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -380,8 +415,10 @@ jobs:
         working-directory: client
         run: |
           chmod +x gradlew
+          ./gradlew --version
           df -h /
-          ./gradlew :TMessagesProj_AppStandalone:assembleAfatDebug --no-daemon --stacktrace -POWPENGRAM_BUILD=0
+          ./gradlew :TMessagesProj_AppStandalone:assembleAfatDebug --no-daemon --stacktrace -POWPENGRAM_BUILD=0 2>&1 | tee /tmp/build.log
+          test ${PIPESTATUS[0]} -eq 0
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx6g -Dfile.encoding=UTF-8"
 
@@ -390,6 +427,15 @@ jobs:
         run: |
           find client/TMessagesProj_AppStandalone/build/outputs -name "*.apk" -exec ls -lh {} \; || true
           df -h / || true
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: /tmp/build.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
