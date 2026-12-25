@@ -1,8 +1,9 @@
 # ============================================================
-#   Pejvin  -  cloud build (v3.3)
-#   v3.3: the submodule check now reads the real list from
-#   .gitmodules instead of a hardcoded one (v3.2 had a bogus
-#   entry and produced a false alarm).
+#   Pejvin  -  cloud build (v3.4)
+#   v3.4: submodules are no longer left to actions/checkout.
+#   checkout's "--depth 1" cannot find the pinned commits of most
+#   submodules, so we init them ourselves: shallow+parallel first,
+#   then a full fetch per failing submodule with retries.
 # ============================================================
 name: build-pejvin-apk
 
@@ -19,57 +20,71 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 350
 
     steps:
       - name: Free space report
         run: df -h / ; nproc ; free -g
 
-      - name: Get the client source (with submodules)
+      - name: Get the client source
         uses: actions/checkout@v4
         with:
           repository: owpengram/owpengram-android-client
           path: client
           fetch-depth: 1
-          submodules: recursive
+          submodules: false
 
-      - name: Check submodules
-        working-directory: client
+      - name: Fetch submodules
         run: |
           set -u
+          cd "$GITHUB_WORKSPACE/client"
 
-          echo "=== uninitialised submodules (lines starting with '-') ==="
-          if git submodule status --recursive | grep -q '^-'; then
-            git submodule status --recursive | grep '^-' || true
-            echo "##[error] some submodules were never fetched - trying to fix them now"
-            git submodule update --init --recursive --depth 1 || true
+          echo "=== state right after checkout ==="
+          git submodule status --recursive | awk '{print $1}' | cut -c1 | sort | uniq -c
+
+          echo "=== sync urls ==="
+          git submodule sync --recursive
+
+          echo "=== attempt 1: shallow, parallel (fast) ==="
+          git submodule update --init --recursive --depth 1 --jobs 4 2>&1 | tail -20 || true
+          left1=$(git submodule status --recursive | grep -c '^-' || true)
+          echo "still uninitialised after attempt 1: $left1"
+
+          if [ "$left1" -gt 0 ]; then
+            echo "=== attempt 2: full history for the ones that failed ==="
+            # shallow fetch cannot find commits that are not the branch tip, so pull
+            # the real history for those submodules
+            git submodule status --recursive | grep '^-' | awk '{print $2}' > /tmp/pending.txt || true
+            cat /tmp/pending.txt
+            while read -r p; do
+              [ -z "$p" ] && continue
+              echo "--- full fetch: $p"
+              for t in 1 2 3; do
+                if git submodule update --init --recursive --jobs 2 -- "$p"; then break; fi
+                echo "    retry $t for $p"; sleep 5
+              done
+            done < /tmp/pending.txt
           fi
-          git submodule status --recursive | grep '^-' && { echo "##[error] still missing"; exit 1; } || echo "  none uninitialised"
+
+          left2=$(git submodule status --recursive | grep -c '^-' || true)
+          echo "still uninitialised after attempt 2: $left2"
+          git submodule status --recursive | grep '^-' || true
 
           echo "=== every path from .gitmodules must be non-empty ==="
-          missing=0
-          total=0
+          missing=0; total=0
           for path in $(git config -f .gitmodules --get-regexp '\.path$' | awk '{print $2}'); do
             total=$((total+1))
-            if [ -d "$path" ] && [ -n "$(ls -A "$path" 2>/dev/null)" ]; then
-              :
-            else
-              echo "  EMPTY $path"
-              missing=$((missing+1))
+            if [ -d "$path" ] && [ -n "$(ls -A "$path" 2>/dev/null)" ]; then :; else
+              echo "  EMPTY $path"; missing=$((missing+1))
             fi
           done
-          echo "  checked $total submodule paths, $missing empty"
-
-          echo "=== the two the gradle build absolutely needs ==="
-          for d in TMessagesProj_Modules/media TMessagesProj/jni/td; do
-            if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then echo "  OK   $d"; else echo "  MISSING $d"; missing=$((missing+1)); fi
-          done
+          echo "  checked $total paths, $missing empty"
 
           if [ "$missing" -gt 0 ]; then
-            echo "##[error] $missing submodule path(s) empty - Gradle cannot configure"
+            echo "##[error] $missing submodule path(s) still empty"
             exit 1
           fi
-          echo "submodules look complete"
+          echo "submodules complete"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -429,6 +444,7 @@ jobs:
         run: |
           find client/TMessagesProj_AppStandalone/build/outputs -name "*.apk" -exec ls -lh {} \; || true
           df -h / || true
+          du -sh client 2>/dev/null || true
 
       - name: Upload build log on failure
         if: failure()
