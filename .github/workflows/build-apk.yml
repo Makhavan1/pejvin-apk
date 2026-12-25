@@ -1,8 +1,8 @@
 # ============================================================
-#   Pejvin  -  cloud build (v3.2)
-#   new in v3.2: the repo has 28 git submodules and the build
-#   cannot configure without them -> checkout now fetches them,
-#   and a step verifies they are really there before Gradle runs.
+#   Pejvin  -  cloud build (v3.3)
+#   v3.3: the submodule check now reads the real list from
+#   .gitmodules instead of a hardcoded one (v3.2 had a bogus
+#   entry and produced a false alarm).
 # ============================================================
 name: build-pejvin-apk
 
@@ -37,34 +37,36 @@ jobs:
         working-directory: client
         run: |
           set -u
-          echo "=== submodules present ==="
-          git submodule status --recursive 2>/dev/null | head -40
 
-          echo "=== checking the ones the build cannot live without ==="
+          echo "=== uninitialised submodules (lines starting with '-') ==="
+          if git submodule status --recursive | grep -q '^-'; then
+            git submodule status --recursive | grep '^-' || true
+            echo "##[error] some submodules were never fetched - trying to fix them now"
+            git submodule update --init --recursive --depth 1 || true
+          fi
+          git submodule status --recursive | grep '^-' && { echo "##[error] still missing"; exit 1; } || echo "  none uninitialised"
+
+          echo "=== every path from .gitmodules must be non-empty ==="
           missing=0
-          for d in \
-            TMessagesProj_Modules/media \
-            TMessagesProj_Modules/jlatexmath \
-            TMessagesProj/jni/td \
-            TMessagesProj/jni/boringssl \
-            TMessagesProj/jni/third_party/boringssl \
-            TMessagesProj/jni/voip/webrtc \
-            TMessagesProj/jni/third_party/ffmpeg \
-            TMessagesProj/jni/third_party/libvpx \
-            TMessagesProj/jni/third_party/dav1d \
-            TMessagesProj/jni/tgcalls
-          do
-            if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then
-              echo "  OK   $d"
+          total=0
+          for path in $(git config -f .gitmodules --get-regexp '\.path$' | awk '{print $2}'); do
+            total=$((total+1))
+            if [ -d "$path" ] && [ -n "$(ls -A "$path" 2>/dev/null)" ]; then
+              :
             else
-              echo "  EMPTY $d"
+              echo "  EMPTY $path"
               missing=$((missing+1))
             fi
           done
+          echo "  checked $total submodule paths, $missing empty"
+
+          echo "=== the two the gradle build absolutely needs ==="
+          for d in TMessagesProj_Modules/media TMessagesProj/jni/td; do
+            if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then echo "  OK   $d"; else echo "  MISSING $d"; missing=$((missing+1)); fi
+          done
 
           if [ "$missing" -gt 0 ]; then
-            echo "##[error] $missing submodule(s) are empty - the Gradle build cannot configure"
-            echo "##[error] try: git submodule update --init --recursive --depth 1"
+            echo "##[error] $missing submodule path(s) empty - Gradle cannot configure"
             exit 1
           fi
           echo "submodules look complete"
@@ -417,8 +419,8 @@ jobs:
           chmod +x gradlew
           ./gradlew --version
           df -h /
-          ./gradlew :TMessagesProj_AppStandalone:assembleAfatDebug --no-daemon --stacktrace -POWPENGRAM_BUILD=0 2>&1 | tee /tmp/build.log
-          test ${PIPESTATUS[0]} -eq 0
+          set -o pipefail
+          ./gradlew :TMessagesProj_AppStandalone:assembleAfatDebug --no-daemon --stacktrace -POWPENGRAM_BUILD=0 2>&1 | tee ../build.log
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx6g -Dfile.encoding=UTF-8"
 
@@ -433,7 +435,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: /tmp/build.log
+          path: build.log
           if-no-files-found: ignore
           retention-days: 7
 
