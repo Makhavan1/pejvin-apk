@@ -590,14 +590,20 @@ jobs:
           set -eu
           R=TMessagesProj/src/main/res
           mkdir -p $R/values-fa
-          # The language packs live in this repo (lang/*.b64), uploaded by
-          # START-API: a workflow file may not exceed 500 KB and two full
-          # Telegram packs are ~570 KB of base64.
+          # The language packs are the raw gzip in this repo (lang/*.gz),
+          # written there by START-API. The contents API decodes base64
+          # before storing, so the file on disk is binary gzip -- reading it
+          # with `base64 -d` was the bug in run 12.
           L="$GITHUB_WORKSPACE/lang"
-          test -s "$L/fa.xml.gz.b64" || { echo '##[error] lang/fa.xml.gz.b64 is missing from the repo'; exit 1; }
-          test -s "$L/ar.xml.gz.b64" || { echo '##[error] lang/ar.xml.gz.b64 is missing from the repo'; exit 1; }
-          base64 -d < "$L/fa.xml.gz.b64" | gunzip > $R/values-fa/strings.xml
-          base64 -d < "$L/ar.xml.gz.b64" | gunzip > $R/values-ar/strings.xml
+          for f in "$L/fa.xml.gz" "$L/ar.xml.gz"; do
+            test -s "$f" || { echo "##[error] $f is missing from the repo"; exit 1; }
+            magic=$(head -c2 "$f" | od -An -tx1 | tr -d ' \n')
+            if [ "$magic" != "1f8b" ]; then
+              echo "##[error] $f is not a gzip file (magic $magic) - re-run START-API.bat"; exit 1
+            fi
+          done
+          gunzip -c "$L/fa.xml.gz" > $R/values-fa/strings.xml
+          gunzip -c "$L/ar.xml.gz" > $R/values-ar/strings.xml
           echo "[*] fa: $(grep -c '<string name=' $R/values-fa/strings.xml) strings"
           echo "[*] ar: $(grep -c '<string name=' $R/values-ar/strings.xml) strings"
           python3 - <<'PY'
